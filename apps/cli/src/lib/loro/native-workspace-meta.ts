@@ -45,11 +45,15 @@ import {
   isLegacyRoomPublished,
   isNativeEncryptedWorkspaceEnabled,
   nativeMetaWriteBackMarker,
+  nativeSupportsRoost,
   nativeWriterState,
   nativeRepoDataDir,
   readNativeMetaWriteBackMarker,
+  setNativeNamespaceCloudSynced,
+  setNativeNamespaceEncryption,
   type LegacyFlockBundle,
   type NativeRepoHostLauncher,
+  type NativeRoostRepoClient,
 } from '@lody/shared/node/native-repo';
 import { isNativeWorkspaceMetaEnabled } from '@lody/shared/node/installation-profile';
 import { finishPendingConversationSearchDrops } from '@lody/shared/node/native-conversation-search';
@@ -60,7 +64,10 @@ import {
   nativeLocalIdentities,
   nativePendingWipeMarker,
 } from '@lody/shared/node/native-encrypted-workspace';
-import { nativeCloudPendingUpload } from '@lody/shared/node/native-cloud-workspace';
+import {
+  markNativeCloudRemoteUnconfigured,
+  nativeCloudPendingUpload,
+} from '@lody/shared/node/native-cloud-workspace';
 import {
   createNativeDocs,
   createNativeRemoteHistoryPort,
@@ -86,6 +93,11 @@ import {
 } from '@lody/shared/node/native-workspace-meta';
 import { getCliPlatformKind } from '@/lib/cli-platform';
 import { getCliNodeExecutable } from '@/lib/managed-daemon-release';
+import {
+  exportNativeRoostStreamsToLegacy,
+  importLegacyRoostStreams,
+} from '@/session/roost-native-migration';
+import { defaultRoostDatabasePath } from '@/session/roost-node-session';
 import type { Logger } from '@/utils/logger';
 import {
   collectNativeEngineDiagnostics,
@@ -257,7 +269,7 @@ export async function openNativeWorkspaceMeta(
 ): ReturnType<typeof openNativeWorkspaceMetaOnce> {
   try {
     const opened = await openNativeWorkspaceMetaOnce(...args);
-    if (!args[4]) recordNativeNamespace(args[0], 'none');
+    if (!args[4]?.attachNativeEngine) recordNativeNamespace(args[0], 'none');
     return opened;
   } catch (error) {
     if (!isNativeMigrationDeferred(error)) recordNativeEvent('migrationFailure');
@@ -277,21 +289,42 @@ async function openNativeWorkspaceMetaOnce(
    * legacy cursors' lower bounds, absent when a stream was never synced); the
    * rest is queued for upload, as the legacy client would have uploaded it next.
    * Nothing the remote already confirmed is re-uploaded or re-signed.
+   *
+   * `attachNativeEngine` may be omitted in offline/detached mode so cloud/E2EE
+   * migration still preserves `isCloudSynced` and `enqueueOutbox` without making
+   * any network requests.
    */
   remote?: {
     kind?: 'encrypted' | 'cloud';
-    attachNativeEngine(client: RepoClient, dataDir: string): Promise<void>;
+    attachNativeEngine?: (client: RepoClient, dataDir: string) => Promise<void>;
     confirmed: ReturnType<typeof legacyConfirmedVersions>;
+  },
+  options?: {
+    readonly isCloudSynced?: boolean;
   }
 ): Promise<{
+  client: RepoClient;
   meta: NativeWorkspaceMeta;
   flockDocs: ExternalFlockDocsAdapter;
   docs: ExternalDocsAdapter;
+  roost?: {
+    readonly client: NativeRoostRepoClient;
+    readonly dataDir: string;
+  };
 }> {
   const isEncrypted = remote !== undefined && (remote.kind ?? 'encrypted') === 'encrypted';
+  const isCloudSynced = options?.isCloudSynced ?? remote !== undefined;
   if (remote && !remote.confirmed.known()) throw new LegacyConfirmationUnavailableError();
   const { client, dataDir } = await connectCliNativeRepo();
-  if (remote) await remote.attachNativeEngine(client, dataDir);
+  if (remote?.attachNativeEngine) {
+    await remote.attachNativeEngine(client, dataDir);
+  } else if (isCloudSynced) {
+    setNativeNamespaceEncryption(client, workspaceId, isEncrypted ? 'encrypted' : 'plaintext');
+    setNativeNamespaceCloudSynced(client, workspaceId, true);
+    if (!isEncrypted) {
+      await markNativeCloudRemoteUnconfigured(client, workspaceId);
+    }
+  }
   if (
     isEncrypted &&
     nativeWriterState(client, workspaceId) === 'pending' &&
@@ -350,22 +383,44 @@ async function openNativeWorkspaceMetaOnce(
       )) === 'imported'
     )
       rendererDocsImported += 1;
+  const roostSupported = await nativeSupportsRoost(client);
+  let roostStreamsImported = 0;
+  if (roostSupported) {
+    const legacyRoostDbPath = isEncrypted
+      ? path.join(path.dirname(legacyDbPath), 'roost', 'history.sqlite3')
+      : defaultRoostDatabasePath();
+    roostStreamsImported = await importLegacyRoostStreams({
+      client: client as NativeRoostRepoClient,
+      workspaceId,
+      roostDbPath: legacyRoostDbPath,
+      isCloudSynced,
+      isEncrypted,
+      source: CLI_SOURCE,
+    });
+  }
   await writeFile(nativeMetaWriteBackMarker(path.dirname(legacyDbPath)), workspaceId);
   const remoteLabel = isEncrypted
     ? ' (encrypted, synced from the content bucket)'
-    : remote
+    : remote?.attachNativeEngine
       ? ' (cloud, synced from Loro Streams)'
-      : '';
+      : isCloudSynced
+        ? ' (cloud, offline)'
+        : '';
   logger.info(
     `[${workspaceId}] Native Workspace Meta${remoteLabel}: ` +
-      `legacy CLI sources ${results.join(', ')}; ${rendererDocsImported} renderer-only documents imported`
+      `legacy CLI sources ${results.join(', ')}; ${rendererDocsImported} renderer-only documents imported` +
+      (roostSupported ? `; ${roostStreamsImported} Roost streams imported` : '')
   );
-  return nativeAdapters(
+  return {
     client,
-    workspaceId,
-    { source: CLI_SOURCE, load: loadLegacyDoc },
-    importsToday
-  );
+    ...nativeAdapters(
+      client,
+      workspaceId,
+      { source: CLI_SOURCE, load: loadLegacyDoc },
+      importsToday
+    ),
+    ...(roostSupported ? { roost: { client: client as NativeRoostRepoClient, dataDir } } : {}),
+  };
 }
 
 function nativeAdapters(
@@ -472,7 +527,8 @@ export async function mergeNativeSourceIntoLegacyRepo(
   sourcePath: string,
   workspaceId: string,
   legacyRepo: LoroRepo,
-  legacyStorage: StorageAdapter
+  legacyStorage: StorageAdapter,
+  options?: { readonly roostDbPath?: string }
 ): Promise<boolean> {
   const repoDir = path.join(sourcePath, 'loro-repo', workspaceId);
   const owner = await readNativeMetaWriteBackMarker(repoDir);
@@ -499,6 +555,14 @@ export async function mergeNativeSourceIntoLegacyRepo(
         onlyBehind: false,
       }
     );
+    if (options?.roostDbPath && (await nativeSupportsRoost(connection.client))) {
+      await exportNativeRoostStreamsToLegacy({
+        client: connection.client as NativeRoostRepoClient,
+        workspaceId,
+        legacyRepo,
+        roostDbPath: options.roostDbPath,
+      });
+    }
     return true;
   } finally {
     if (!existing) await connection.close();
@@ -547,6 +611,18 @@ export async function writeBackNativeWorkspaceMeta(
       legacyStorage,
       { createMissingFlockRooms: !isCloud, onlyBehind: isCloud }
     );
+    let roostWritten = 0;
+    if (await nativeSupportsRoost(client)) {
+      const legacyRoostDbPath = encrypted
+        ? path.join(repoDir, 'roost', 'history.sqlite3')
+        : defaultRoostDatabasePath();
+      roostWritten = await exportNativeRoostStreamsToLegacy({
+        client: client as NativeRoostRepoClient,
+        workspaceId,
+        legacyRepo,
+        roostDbPath: legacyRoostDbPath,
+      });
+    }
     const handoffs = await writeNativeShortcutHandoffs(
       client,
       workspaceId,
@@ -556,7 +632,7 @@ export async function writeBackNativeWorkspaceMeta(
     forgetRecordedShortcutRooms(client, workspaceId);
     await rm(marker, { force: true });
     logger.info(
-      `[${workspaceId}] Native Workspace Meta written back to the legacy replica (${written} documents, ${handoffs.length} Prompt Shortcut handoffs)`
+      `[${workspaceId}] Native Workspace Meta written back to the legacy replica (${written} documents, ${roostWritten} Roost streams, ${handoffs.length} Prompt Shortcut handoffs)`
     );
   } finally {
     await connection.close();
