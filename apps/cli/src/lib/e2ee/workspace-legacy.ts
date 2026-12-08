@@ -2086,7 +2086,11 @@ async function openWorkspaceOwned(
    * seals and opens this workspace's rooms with keys this verified runtime installs.
    * Called once by the document owner after this workspace opened (admission done).
    */
-  const attachNativeEngine = async (client: RepoClient, dataDir: string) => {
+  const attachNativeEngine = async (
+    client: RepoClient,
+    dataDir: string,
+    attachOptions?: { readonly offline?: boolean }
+  ) => {
     if (closed) throw new Error('e2ee_closed');
     if (opened.runtime.hasExternalUpgradeHalt()) throw new Error('e2ee_upgrade_required');
     if (nativeEngine) throw new Error('e2ee_native_engine_attached');
@@ -2127,6 +2131,7 @@ async function openWorkspaceOwned(
       workspaceId: ws,
       genesisHash: binding.genesisHash,
       writer: nativeWriter,
+      ...(attachOptions?.offline ? { offline: true } : {}),
       contentToken: async (rejectedToken) => {
         try {
           return await options.cloud.getContentToken({
